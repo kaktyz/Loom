@@ -1,6 +1,7 @@
 use loom_win32_shell::{
     hello::owned_foreground_window,
     passkey_creation::{CreatedPasskey, PasskeyRequest, cancellation, close, create, is_supported},
+    passkey_sign_in::{SignInRequest, SignedInPasskey, sign_in},
 };
 use safer_ffi::prelude::*;
 use std::{
@@ -17,6 +18,7 @@ use windows::{
 const FIRST_PAUSE: Duration = Duration::from_millis(100);
 
 type Reply = extern "C" fn(u32, i32, usize, usize);
+type GetReply = extern "C" fn(u32, i32, usize, usize, usize, usize);
 
 #[derive(Clone, Copy, PartialEq)]
 struct Creation {
@@ -28,6 +30,7 @@ struct Creation {
 struct Creations {
     open: HashMap<u32, Creation>,
     created: HashMap<u32, CreatedPasskey>,
+    signed_in: HashMap<u32, SignedInPasskey>,
 }
 
 #[derive_ReprC]
@@ -37,6 +40,13 @@ pub struct LoomPasskeyOptions {
     attestation: u32,
     timeout: u32,
     resident_key: bool,
+}
+
+#[derive_ReprC]
+#[repr(C)]
+pub struct LoomPasskeyGetOptions {
+    user_verification: u32,
+    timeout: u32,
 }
 
 static CREATIONS: LazyLock<Mutex<Creations>> = LazyLock::new(Mutex::default);
@@ -77,6 +87,40 @@ fn start(id: u32, cancellation: GUID, make: impl FnOnce() -> Result<CreatedPassk
         creations.open.insert(id, Creation { cancellation, stopped: false });
     }
     let is_started = thread::Builder::new().name("loom-passkey".into()).spawn(move || run(id, make, reply)).is_ok();
+    if !is_started {
+        creations().open.remove(&id);
+    }
+    is_started
+}
+
+fn run_get(id: u32, get: impl FnOnce() -> Result<SignedInPasskey, HRESULT>, reply: GetReply) {
+    let is_wanted = creations().open.get(&id).is_some_and(|creation| !creation.stopped);
+    let got = if is_wanted { get() } else { Err(cancelled()) };
+    let (status, credential, authenticator, signature, user) = {
+        let mut creations = creations();
+        creations.open.remove(&id);
+        match got {
+            Ok(passkey) => {
+                let lengths = (0, passkey.credential.len(), passkey.authenticator_data.len(), passkey.signature.len(), passkey.user_id.len());
+                creations.signed_in.insert(id, passkey);
+                lengths
+            }
+            Err(status) => (if status.is_err() { status.0 } else { E_FAIL.0 }, 0, 0, 0, 0),
+        }
+    };
+    reply(id, status, credential, authenticator, signature, user);
+    creations().signed_in.remove(&id);
+}
+
+fn start_get(id: u32, cancellation: GUID, get: impl FnOnce() -> Result<SignedInPasskey, HRESULT> + Send + 'static, reply: GetReply) -> bool {
+    {
+        let mut creations = creations();
+        if creations.open.contains_key(&id) {
+            return false;
+        }
+        creations.open.insert(id, Creation { cancellation, stopped: false });
+    }
+    let is_started = thread::Builder::new().name("loom-passkey".into()).spawn(move || run_get(id, get, reply)).is_ok();
     if !is_started {
         creations().open.remove(&id);
     }
@@ -139,9 +183,40 @@ pub fn loom_passkey_create(
 }
 
 #[ffi_export]
+pub fn loom_passkey_sign_in(
+    id: u32,
+    window: u64,
+    relying_party: char_p::Ref<'_>,
+    client_data: c_slice::Ref<'_, u8>,
+    hash_algorithm: char_p::Ref<'_>,
+    options: LoomPasskeyGetOptions,
+    reply: extern "C" fn(u32, i32, usize, usize, usize, usize),
+) -> bool {
+    let Ok(cancellation) = cancellation() else { return false };
+    let request = SignInRequest {
+        relying_party: relying_party.to_string(),
+        client_data: client_data.to_vec(),
+        hash_algorithm: hash_algorithm.to_string(),
+        user_verification: options.user_verification,
+        timeout: options.timeout,
+    };
+    let get = move || {
+        let owner = owned_foreground_window(window).ok_or_else(cancelled)?;
+        sign_in(owner, &request, &cancellation).map_err(|error| error.code())
+    };
+    start_get(id, cancellation, get, reply)
+}
+
+#[ffi_export]
 pub fn loom_passkey_take(id: u32, mut bytes: c_slice::Mut<'_, u8>) -> bool {
-    let Some(passkey) = creations().created.remove(&id) else { return false };
-    let joined = [passkey.credential, passkey.attestation].concat();
+    let created = creations().created.remove(&id);
+    let joined = if let Some(passkey) = created {
+        [passkey.credential, passkey.attestation].concat()
+    } else if let Some(passkey) = creations().signed_in.remove(&id) {
+        [passkey.credential, passkey.authenticator_data, passkey.signature, passkey.user_id].concat()
+    } else {
+        return false;
+    };
     let fits = joined.len() == bytes.len();
     if fits {
         bytes.copy_from_slice(&joined);
@@ -176,6 +251,13 @@ mod tests {
         answers[&id].send((status, is_taken.then_some(bytes))).unwrap();
     }
 
+    extern "C" fn answered_get(id: u32, status: i32, credential: usize, authenticator: usize, signature: usize, user: usize) {
+        let mut bytes = vec![0; credential + authenticator + signature + user];
+        let is_taken = loom_passkey_take(id, bytes.as_mut_slice().into());
+        let answers = ANSWERS.lock().unwrap();
+        answers[&id].send((status, is_taken.then_some(bytes))).unwrap();
+    }
+
     fn answers(id: u32) -> Receiver<Answer> {
         let (send, receive) = channel();
         ANSWERS.lock().unwrap().insert(id, send);
@@ -184,6 +266,10 @@ mod tests {
 
     fn passkey() -> CreatedPasskey {
         CreatedPasskey { credential: vec![1, 2], attestation: vec![7, 1, 2] }
+    }
+
+    fn signed_in() -> SignedInPasskey {
+        SignedInPasskey { credential: vec![1, 2], authenticator_data: vec![3], signature: vec![4, 5], user_id: vec![6] }
     }
 
     #[test]
@@ -247,5 +333,33 @@ mod tests {
         run(5, || panic!("opened"), answered);
         assert_eq!(receive.recv_timeout(WAIT).unwrap(), (cancelled().0, None));
         assert!(!creations().open.contains_key(&5));
+    }
+
+    #[test]
+    fn a_window_of_another_program_gets_no_sign_in_dialog() {
+        let receive = answers(6);
+        let text = |value: &str| char_p::Box::try_from(value.to_owned()).unwrap();
+        let (party, hash) = (text("telegram.org"), text("SHA-256"));
+        let desktop = HWND::GetDesktopWindow().ptr() as u64;
+        let options = LoomPasskeyGetOptions { user_verification: 2, timeout: 1_000 };
+        assert!(loom_passkey_sign_in(6, desktop, party.as_ref(), [0x7b_u8][..].into(), hash.as_ref(), options, answered_get));
+        assert_eq!(receive.recv_timeout(WAIT).unwrap(), (cancelled().0, None));
+    }
+
+    #[test]
+    fn a_signed_in_passkey_can_be_taken_once_while_it_is_reported() {
+        let receive = answers(7);
+        assert!(start_get(7, GUID::from_u128(7), || Ok(signed_in()), answered_get));
+        assert_eq!(receive.recv_timeout(WAIT).unwrap(), (0, Some(vec![1, 2, 3, 4, 5, 6])));
+        assert!(!loom_passkey_take(7, [0_u8; 6].as_mut_slice().into()));
+    }
+
+    #[test]
+    fn a_sign_in_error_keeps_its_status() {
+        let receive = answers(8);
+        assert!(start_get(8, GUID::from_u128(8), || Err(HRESULT(0x8009_0036_u32 as i32)), answered_get));
+        assert_eq!(receive.recv_timeout(WAIT).unwrap(), (0x8009_0036_u32 as i32, None));
+        assert!(start_get(8, GUID::from_u128(8), || Err(HRESULT(0)), answered_get));
+        assert_eq!(receive.recv_timeout(WAIT).unwrap(), (E_FAIL.0, None));
     }
 }

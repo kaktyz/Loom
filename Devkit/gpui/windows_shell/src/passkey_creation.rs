@@ -78,7 +78,7 @@ pub fn close(cancellation: &GUID) {
     }
 }
 
-unsafe fn copied(data: *const u8, length: u32) -> Option<Vec<u8>> {
+pub(crate) unsafe fn copied(data: *const u8, length: u32) -> Option<Vec<u8>> {
     let is_usable = !data.is_null() && (1..=FIELD_LIMIT).contains(&length);
     is_usable.then(|| unsafe { slice::from_raw_parts(data, length as usize) }.to_vec())
 }
@@ -92,7 +92,7 @@ unsafe fn read(answer: &WEBAUTHN_CREDENTIAL_ATTESTATION) -> Option<CreatedPasske
     }
 }
 
-fn length(bytes: &[u8]) -> Result<u32> {
+pub(crate) fn length(bytes: &[u8]) -> Result<u32> {
     u32::try_from(bytes.len()).map_err(|_| E_INVALIDARG.into())
 }
 

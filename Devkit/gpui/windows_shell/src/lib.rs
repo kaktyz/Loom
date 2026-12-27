@@ -7,6 +7,7 @@ pub mod fault;
 pub mod graphics;
 pub mod hello;
 pub mod passkey_creation;
+pub mod passkey_sign_in;
 pub mod preview;
 pub mod raw_input;
 pub mod resources;

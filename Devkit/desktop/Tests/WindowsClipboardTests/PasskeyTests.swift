@@ -29,17 +29,22 @@ final class PasskeyTests: XCTestCase {
     private let desktop = UInt64(UInt(bitPattern: GetDesktopWindow()))
     private let request = PlatformPasskeyRegistrationRequest(relyingParty: "telegram.org", challenge: Data([1, 2, 3]), userName: "Test", userID: Data([4]), algorithms: [-7, -257])
 
-    func testThePlatformCreatesPasskeysAndDoesNotOfferToSignIn() {
+    func testThePlatformCreatesPasskeysAndSignsIn() {
         let platform = WindowsPlatform(FakeOwner())
         XCTAssertTrue(platform.passkeys is WindowsPasskeys)
         XCTAssertTrue(HostPasskeys().isSupported)
-        XCTAssertFalse(platform.passkeys.isAvailable)
-        let refused = expectation(description: "sign in")
-        platform.passkeys.assert(relyingParty: "telegram.org", challenge: Data([1]), anchor: window) {
+        XCTAssertTrue(platform.passkeys.isAvailable)
+    }
+
+    func testAWindowOfAnotherProgramGetsNoSignInDialog() {
+        let passkeys = WindowsPasskeys(host: HostPasskeys(window: { [desktop] in desktop }))
+        let done = expectation(description: "refused")
+        passkeys.assert(relyingParty: "telegram.org", challenge: Data([1]), anchor: window) {
+            XCTAssertTrue(Thread.isMainThread)
             XCTAssertNil($0)
-            refused.fulfill()
+            done.fulfill()
         }
-        wait(for: [refused], timeout: 10)
+        wait(for: [done], timeout: 10)
     }
 
     func testAWindowOfAnotherProgramGetsNoDialog() {

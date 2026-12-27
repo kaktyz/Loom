@@ -799,6 +799,15 @@ static inline bool loom_passkey_make(uint32_t id, uint64_t window, const char *_
 static inline bool loom_passkey_copy(uint32_t id, uint8_t *_Nonnull data, size_t length) {
     return length > 0 && loom_passkey_take(id, (LoomClipboardBuffer){data, length});
 }
+typedef struct { uint32_t user_verification, timeout; } LoomPasskeyGetOptions;
+typedef void (*LoomPasskeyGetReply)(uint32_t id, int32_t status, size_t credential, size_t authenticator, size_t signature, size_t user);
+bool loom_passkey_sign_in(uint32_t id, uint64_t window, const char *_Nonnull relying_party, LoomClipboardBytes client_data, const char *_Nonnull hash_algorithm,
+                          LoomPasskeyGetOptions options, LoomPasskeyGetReply _Nonnull reply);
+static inline bool loom_passkey_get(uint32_t id, uint64_t window, const char *_Nonnull relying_party, const uint8_t *_Nonnull client_data, size_t client_data_length,
+                                    const char *_Nonnull hash_algorithm, LoomPasskeyGetOptions options, LoomPasskeyGetReply _Nonnull reply) {
+    return client_data_length > 0
+        && loom_passkey_sign_in(id, window, relying_party, (LoomClipboardBytes){client_data, client_data_length}, hash_algorithm, options, reply);
+}
 typedef struct { uint32_t width, height, rate, rate_base, bit_rate, key_interval; bool hevc; } LoomVideoFormat;
 bool loom_video_start(uint32_t id, const char *_Nonnull path, LoomVideoFormat format, void (*_Nonnull wanted)(uint32_t id), void (*_Nonnull finished)(uint32_t id, bool done));
 void loom_video_frame(uint32_t id, LoomVideoPixels rgba, int64_t time, int64_t duration);
